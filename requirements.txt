@@ -12,3 +12,4 @@ pillow
 tqdm
 scipy
 safetensors
+# pydensecrf is optional (often fails to build on Windows); mean-field CRF fallback is used

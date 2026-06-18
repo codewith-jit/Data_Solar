@@ -33,6 +33,9 @@ NEG_TO_POS_RATIO = 1.5
 POSITIVE_SAMPLE_RATIO = 0.42
 NUM_WORKERS = 0
 EARLY_STOP_PATIENCE = 15
+FINETUNE_EPOCHS = 15
+FINETUNE_LR = 1e-5
+HARD_NEG_FRACTION = 0.7
 # =====================================================================
 
 
@@ -124,11 +127,23 @@ class SolarDataset(Dataset):
         self.neg_indices = [i for i, is_pos in enumerate(self.all_is_positive) if not is_pos]
         self.resample_negatives()
 
-    def resample_negatives(self) -> None:
+    def resample_negatives(self, hard_scores: dict[int, float] | None = None) -> None:
         if self.split == "train" and self.neg_to_pos_ratio is not None and self.pos_indices:
             num_neg = int(len(self.pos_indices) * self.neg_to_pos_ratio)
             num_neg = min(num_neg, len(self.neg_indices))
-            selected_neg = random.sample(self.neg_indices, num_neg) if num_neg > 0 else []
+
+            if hard_scores and num_neg > 0:
+                ranked = sorted(self.neg_indices, key=lambda i: hard_scores.get(i, 0.0), reverse=True)
+                num_hard = max(1, int(num_neg * HARD_NEG_FRACTION))
+                hard_picks = ranked[:num_hard]
+                remaining = [i for i in self.neg_indices if i not in hard_picks]
+                num_random = num_neg - len(hard_picks)
+                random_neg = random.sample(remaining, min(num_random, len(remaining))) if num_random > 0 else []
+                selected_neg = hard_picks + random_neg
+            elif num_neg > 0:
+                selected_neg = random.sample(self.neg_indices, num_neg)
+            else:
+                selected_neg = []
             self.selected_indices = sorted(self.pos_indices + selected_neg)
         else:
             self.selected_indices = list(range(len(self.all_image_paths)))
@@ -270,6 +285,51 @@ def evaluate(model, loader, criterion, device, amp_dtype, timer, desc="Validatio
     return running_loss / n, running_iou / n, running_f1 / n, float(np.mean(thresholds))
 
 
+@torch.no_grad()
+def compute_hard_negative_scores(model, dataset: SolarDataset, device, amp_dtype, batch_size: int = 8):
+    """Score negative tiles by mean predicted panel probability (higher = harder false-positive)."""
+    model.eval()
+    scores: dict[int, float] = {}
+    if not dataset.neg_indices:
+        return scores
+
+    loader = DataLoader(
+        _HardNegativeSubset(dataset, dataset.neg_indices),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=NUM_WORKERS,
+        pin_memory=True,
+    )
+    idx_iter = iter(dataset.neg_indices)
+    for images, _ in loader:
+        images = images.to(device, non_blocking=True)
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
+            outputs = model(images)
+            probs = torch.sigmoid(outputs).squeeze(1)
+        for prob_map in probs:
+            idx = next(idx_iter)
+            scores[idx] = float(prob_map.mean().item())
+    return scores
+
+
+class _HardNegativeSubset(Dataset):
+    """Run hard-negative scoring on the full negative tile pool."""
+
+    def __init__(self, base: SolarDataset, indices: list[int]):
+        self.base = base
+        self.indices = indices
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int):
+        global_idx = self.indices[idx]
+        with rasterio.open(self.base.all_image_paths[global_idx]) as src:
+            img = src.read(self.base.use_bands).astype(np.float32)
+        img = np.clip(img / 2047.0, 0.0, 1.0)
+        return torch.from_numpy(img), torch.zeros(1, img.shape[1], img.shape[2])
+
+
 def load_pos_weight(data_dir: str) -> float:
     stats_path = os.path.join(data_dir, "dataset_stats.json")
     if os.path.exists(stats_path):
@@ -369,7 +429,30 @@ def main():
         action="store_true",
         help="Train for the full epoch budget without early stopping.",
     )
+    parser.add_argument(
+        "--finetune",
+        action="store_true",
+        help=f"Short fine-tune: lr={FINETUNE_LR}, {FINETUNE_EPOCHS} epochs, hard-negative mining.",
+    )
+    parser.add_argument("--lr", type=float, default=None, help="Override learning rate")
+    parser.add_argument(
+        "--hard-negative-mining",
+        action="store_true",
+        help="Oversample negative tiles where the model predicts panels (blue roofs, green fields).",
+    )
     args = parser.parse_args()
+
+    if args.finetune:
+        args.hard_negative_mining = True
+        if args.lr is None:
+            args.lr = FINETUNE_LR
+        if args.epochs == EPOCHS:
+            args.epochs = FINETUNE_EPOCHS
+        if not args.no_early_stop:
+            args.no_early_stop = True
+        if args.resume is None and os.path.exists(CHECKPOINT_PATH):
+            args.resume = CHECKPOINT_PATH
+            print(f"Fine-tune mode: loading '{CHECKPOINT_PATH}'")
 
     set_seed(SEED)
     device = require_cuda()
@@ -441,7 +524,8 @@ def main():
     print(f"Model parameters: {param_count:,}")
 
     criterion = CombinedSolarLoss(pos_weight=pos_weight).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+    learning_rate = args.lr if args.lr is not None else LEARNING_RATE
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=10, T_mult=2, eta_min=1e-6)
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
 
@@ -465,6 +549,15 @@ def main():
             f"best Val IoU so far: {best_val_iou:.4f} | patience reset: {patience_counter == 0}"
         )
 
+    if args.finetune and resume_path:
+        args.epochs = start_epoch + FINETUNE_EPOCHS - 1
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = learning_rate
+        print(f"Fine-tune: running epochs {start_epoch}–{args.epochs} at lr={learning_rate:.1e}")
+
+    if args.hard_negative_mining:
+        print(f"Hard-negative mining enabled ({HARD_NEG_FRACTION:.0%} hardest negatives per resample)")
+
     if args.no_early_stop:
         print("Early stopping disabled — will run until the epoch budget is exhausted.")
 
@@ -474,7 +567,14 @@ def main():
         criterion.set_epoch(epoch)
 
         if hasattr(train_dataset, "resample_negatives"):
-            train_dataset.resample_negatives()
+            hard_scores = None
+            if args.hard_negative_mining:
+                hard_scores = compute_hard_negative_scores(
+                    model, train_dataset, device, amp_dtype, batch_size=batch_size
+                )
+            train_dataset.resample_negatives(hard_scores=hard_scores)
+            if args.hard_negative_mining and hard_scores:
+                train_loader = build_train_loader(train_dataset, batch_size, device)
 
         train_loss, train_iou, train_f1 = train_one_epoch(
             model, train_loader, optimizer, criterion, scaler, device, amp_dtype, timer

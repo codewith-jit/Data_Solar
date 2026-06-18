@@ -9,13 +9,14 @@ from scipy.ndimage import binary_closing, binary_fill_holes, generate_binary_str
 from tqdm import tqdm
 
 from model import SolarSegFormer
+from postprocess import refine_probabilities_crf, _HAS_DCRF
 from thresholding import adaptive_threshold_blocks
 
 # =====================================================================
 # CONFIGURATION
 # =====================================================================
 WINDOW_SIZE = 512
-STRIDE = 256
+STRIDE = 128  # 75% overlap — reduces edge artifacts and catches small clusters
 USE_BANDS = [1, 2, 3]
 CHECKPOINT_PATH = "best_segformer.pth"
 OUTPUT_PATH = "segformer_prediction.tif"
@@ -26,6 +27,11 @@ OTSU_LOWER_CLAMP = 0.05
 OTSU_UPPER_CLAMP = 0.65
 MIN_COMPONENT_AREA = 2500
 MORPH_CLOSE_RADIUS = 2
+USE_TTA = True
+USE_CRF = True
+CRF_BLOCK_SIZE = 512
+CRF_OVERLAP = 128
+CRF_ITERS = 5
 # =====================================================================
 
 
@@ -122,12 +128,42 @@ def load_model(model_path: str, device: torch.device) -> SolarSegFormer:
     return model, backbone, checkpoint
 
 
-def run_inference(image_path: str, model_path: str, output_path: str):
+def predict_tile(model, tile_tensor: torch.Tensor, amp_dtype: torch.dtype) -> np.ndarray:
+    with torch.amp.autocast("cuda", dtype=amp_dtype):
+        logits = model(tile_tensor)
+        return torch.sigmoid(logits).squeeze().float().cpu().numpy()
+
+
+def predict_tile_tta(model, tile_tensor: torch.Tensor, amp_dtype: torch.dtype) -> np.ndarray:
+    """Average predictions over flips (4x TTA)."""
+    augments = (
+        (lambda t: t, lambda p: p),
+        (lambda t: torch.flip(t, dims=[3]), lambda p: np.flip(p, axis=1)),
+        (lambda t: torch.flip(t, dims=[2]), lambda p: np.flip(p, axis=0)),
+        (lambda t: torch.flip(t, dims=[2, 3]), lambda p: np.flip(np.flip(p, axis=0), axis=1)),
+    )
+    probs_list = []
+    for augment, invert in augments:
+        aug_tile = augment(tile_tensor)
+        probs = predict_tile(model, aug_tile, amp_dtype)
+        probs_list.append(invert(probs))
+    return np.mean(probs_list, axis=0).astype(np.float32)
+
+
+def run_inference(
+    image_path: str,
+    model_path: str,
+    output_path: str,
+    use_tta: bool = USE_TTA,
+    use_crf: bool = USE_CRF,
+    stride: int = STRIDE,
+):
     print("\n" + "=" * 72)
-    print("Solar Panel Segmentation — SegFormer Window Inference + Otsu Threshold")
+    print("Solar Panel Segmentation — SegFormer + TTA + Overlap + CRF + Otsu")
     print("=" * 72)
     print(f"Image : {os.path.basename(image_path)}")
     print(f"Model : {model_path}")
+    print(f"TTA   : {use_tta} | Stride: {stride} | CRF: {use_crf} ({'pydensecrf' if _HAS_DCRF else 'mean-field'})")
 
     device = require_cuda()
     amp_dtype = get_amp_dtype(device)
@@ -145,31 +181,34 @@ def run_inference(image_path: str, model_path: str, output_path: str):
 
         pred_accum = np.zeros((height, width), dtype=np.float32)
         weight_accum = np.zeros((height, width), dtype=np.float32)
+        rgb_accum = np.zeros((height, width, 3), dtype=np.float32)
         blend_window = get_cosine_window(WINDOW_SIZE)
 
-        y_coords = sorted(set(range(0, max(1, height - WINDOW_SIZE), STRIDE)) | {max(0, height - WINDOW_SIZE)})
-        x_coords = sorted(set(range(0, max(1, width - WINDOW_SIZE), STRIDE)) | {max(0, width - WINDOW_SIZE)})
+        y_coords = sorted(set(range(0, max(1, height - WINDOW_SIZE), stride)) | {max(0, height - WINDOW_SIZE)})
+        x_coords = sorted(set(range(0, max(1, width - WINDOW_SIZE), stride)) | {max(0, width - WINDOW_SIZE)})
         total_steps = len(y_coords) * len(x_coords)
+        predict_fn = predict_tile_tta if use_tta else predict_tile
 
-        print(f"\n[Phase 1] Sliding-window inference ({WINDOW_SIZE}px window, stride {STRIDE})...")
+        print(f"\n[Phase 1] Sliding-window inference ({WINDOW_SIZE}px window, stride {stride}, TTA={use_tta})...")
         with torch.no_grad():
             with tqdm(total=total_steps, desc="Window inference") as pbar:
                 for y in y_coords:
                     for x in x_coords:
                         window = Window(x, y, WINDOW_SIZE, WINDOW_SIZE)
                         tile = src.read(USE_BANDS, window=window).astype(np.float32)
-                        tile = np.clip(tile / 2047.0, 0.0, 1.0)
-                        tile_tensor = torch.from_numpy(tile).unsqueeze(0).to(device)
+                        tile_norm = np.clip(tile / 2047.0, 0.0, 1.0)
+                        tile_tensor = torch.from_numpy(tile_norm).unsqueeze(0).to(device)
 
-                        with torch.amp.autocast("cuda", dtype=amp_dtype):
-                            logits = model(tile_tensor)
-                            probs = torch.sigmoid(logits).squeeze().float().cpu().numpy()
+                        probs = predict_fn(model, tile_tensor, amp_dtype)
 
                         pred_accum[y : y + WINDOW_SIZE, x : x + WINDOW_SIZE] += probs * blend_window
                         weight_accum[y : y + WINDOW_SIZE, x : x + WINDOW_SIZE] += blend_window
+                        rgb_tile = np.transpose(tile_norm, (1, 2, 0))
+                        rgb_accum[y : y + WINDOW_SIZE, x : x + WINDOW_SIZE] += rgb_tile * blend_window[..., np.newaxis]
                         pbar.update(1)
 
         final_probs = pred_accum / (weight_accum + 1e-6)
+        rgb_image = rgb_accum / (weight_accum[..., np.newaxis] + 1e-6)
         print(
             f"Probability map: min={final_probs.min():.4f} max={final_probs.max():.4f} "
             f"mean={final_probs.mean():.4f}"
@@ -182,7 +221,27 @@ def run_inference(image_path: str, model_path: str, output_path: str):
         with rasterio.open(prob_path, "w", **prob_profile) as dst:
             dst.write(final_probs, 1)
 
-        print(f"\n[Phase 2] Block-wise Otsu thresholding ({BLOCK_SIZE}px blocks)...")
+        if use_crf:
+            print(f"\n[Phase 2] Dense CRF refinement ({CRF_BLOCK_SIZE}px blocks, overlap {CRF_OVERLAP})...")
+            pre_crf_mean = float(final_probs.mean())
+            final_probs = refine_probabilities_crf(
+                final_probs,
+                rgb_image,
+                block_size=CRF_BLOCK_SIZE,
+                overlap=CRF_OVERLAP,
+                n_iters=CRF_ITERS,
+            )
+            print(
+                f"CRF refined probability map: min={final_probs.min():.4f} max={final_probs.max():.4f} "
+                f"mean={final_probs.mean():.4f} (was {pre_crf_mean:.4f})"
+            )
+            crf_prob_path = output_path.replace(".tif", "_crf_probabilities.tif")
+            print(f"Saving CRF probability map: {crf_prob_path}")
+            with rasterio.open(crf_prob_path, "w", **prob_profile) as dst:
+                dst.write(final_probs, 1)
+
+        phase_otsu = 3 if use_crf else 2
+        print(f"\n[Phase {phase_otsu}] Block-wise Otsu thresholding ({BLOCK_SIZE}px blocks)...")
         binary_mask = adaptive_threshold_blocks(
             final_probs,
             block_size=BLOCK_SIZE,
@@ -193,7 +252,8 @@ def run_inference(image_path: str, model_path: str, output_path: str):
         raw_positive = int(binary_mask.sum())
         print(f"Raw positives: {raw_positive:,} ({100 * raw_positive / binary_mask.size:.4f}%)")
 
-        print("\n[Phase 3] Post-processing...")
+        phase_post = phase_otsu + 1
+        print(f"\n[Phase {phase_post}] Post-processing...")
         binary_mask = binary_fill_holes(binary_mask).astype(np.uint8)
         if MORPH_CLOSE_RADIUS > 0:
             struct = generate_binary_structure(2, 1)
@@ -237,6 +297,9 @@ if __name__ == "__main__":
     parser.add_argument("--image", type=str, default=None, help="Direct path to input .tif (overrides --folder)")
     parser.add_argument("--model", type=str, default=CHECKPOINT_PATH)
     parser.add_argument("--output", type=str, default=None, help="Output mask path (.tif)")
+    parser.add_argument("--stride", type=int, default=STRIDE, help="Sliding-window stride (default: 128, 75%% overlap)")
+    parser.add_argument("--no-tta", action="store_true", help="Disable test-time augmentation")
+    parser.add_argument("--no-crf", action="store_true", help="Disable dense CRF boundary refinement")
     args = parser.parse_args()
 
     folder_arg = args.folder_flag or args.folder
@@ -254,4 +317,11 @@ if __name__ == "__main__":
         raise FileNotFoundError(f"Image not found: {image_path}")
 
     output_path = args.output or default_output_path(folder_path, image_path)
-    run_inference(image_path, args.model, output_path)
+    run_inference(
+        image_path,
+        args.model,
+        output_path,
+        use_tta=not args.no_tta,
+        use_crf=not args.no_crf,
+        stride=args.stride,
+    )
