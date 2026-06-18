@@ -1,0 +1,33 @@
+{
+  "tile_size": 512,
+  "neg_to_pos_ratio": 1.5,
+  "splits": {
+    "train": {
+      "tiles": 685,
+      "positive_tiles": 274,
+      "negative_tiles": 411,
+      "white_pixels": 9985584,
+      "black_pixels": 169583056,
+      "white_pixel_ratio": 0.055609,
+      "pos_weight_bce": 16.9828
+    },
+    "val": {
+      "tiles": 207,
+      "positive_tiles": 11,
+      "negative_tiles": 196,
+      "white_pixels": 1168972,
+      "black_pixels": 53094836,
+      "white_pixel_ratio": 0.021542,
+      "pos_weight_bce": 45.4201
+    },
+    "test": {
+      "tiles": 70,
+      "positive_tiles": 1,
+      "negative_tiles": 69,
+      "white_pixels": 17134,
+      "black_pixels": 18332946,
+      "white_pixel_ratio": 0.000934,
+      "pos_weight_bce": 1069.9747
+    }
+  }
+}
