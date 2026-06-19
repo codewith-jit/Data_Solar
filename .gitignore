@@ -1,27 +1,25 @@
+# Python bytecode
 *.pyc
 *.pyo
 *.pyd
-*.pyw
-*.pyz
-*.pywz
-*.pyzw
-*.pyzwz
-*.pyzwzw
-*.pyzwzwzw
-*.pyzwzwzwzw
-*.pyzwzwzwzwzw
-*.pyzwzwzwzwzwzw
-*.tif.aux
+__pycache__/
+
+# Large model weights — carry on Google Drive
+*.pth
+
+# Conda environment pack — carry on Google Drive
+*.tar.gz
+*.tar
+solar_env/
+
+# GeoTIFF scene images and sidecar files — carry on Google Drive
 *.tif
+*.tif.aux
+*.tif.aux.xml
 *.tif.ovr
-*.tif.ovr.aux
-*.tif.ovr.aux.xml
-*.tif.ovr.aux.xml.aux
-*.tif.ovr.aux.xml.aux.xml
-*.tif.ovr.aux.xml.aux.xml.aux
-*.tif.ovr.aux.xml.aux.xml.aux.xml
-*.tif.ovr.aux.xml.aux.xml.aux.xml.aux
-*.tif.ovr.aux.xml.aux.xml.aux.xml.aux.xml
-*.tif.ovr.aux.xml.aux.xml.aux.xml.aux.xml.aux
+*.aux.xml
 *.png
-solar_env.tar.gz
+
+# Training logs
+*.log
+train_resume.log
