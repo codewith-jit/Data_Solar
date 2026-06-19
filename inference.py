@@ -16,7 +16,7 @@ from thresholding import adaptive_threshold_blocks
 # CONFIGURATION
 # =====================================================================
 WINDOW_SIZE = 512
-STRIDE = 128  # 75% overlap — reduces edge artifacts and catches small clusters
+STRIDE = 384  # 25% overlap — fast inference; cosine blending still suppresses seam artifacts
 USE_BANDS = [1, 2, 3]
 CHECKPOINT_PATH = "best_segformer.pth"
 OUTPUT_PATH = "segformer_prediction.tif"
@@ -297,7 +297,7 @@ if __name__ == "__main__":
     parser.add_argument("--image", type=str, default=None, help="Direct path to input .tif (overrides --folder)")
     parser.add_argument("--model", type=str, default=CHECKPOINT_PATH)
     parser.add_argument("--output", type=str, default=None, help="Output mask path (.tif)")
-    parser.add_argument("--stride", type=int, default=STRIDE, help="Sliding-window stride (default: 128, 75%% overlap)")
+    parser.add_argument("--stride", type=int, default=STRIDE, help="Sliding-window stride (default: 384, 25%% overlap)")
     parser.add_argument("--no-tta", action="store_true", help="Disable test-time augmentation")
     parser.add_argument("--no-crf", action="store_true", help="Disable dense CRF boundary refinement")
     args = parser.parse_args()
